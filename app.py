@@ -8,7 +8,8 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple, Union
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
@@ -19,46 +20,137 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 @dataclass
 class SenderConfig:
-    xroad_base_url: str
-    xroad_service_path: str
+    security_server_url: str
     xroad_client_id: str
-    xroad_member_class: str
-    xroad_member_code: str
-    xroad_subsystem_code: str
+    xroad_service_id: str
+    xroad_rest_path: str
+    xroad_issue: str
+    xroad_user_id: str
+    xroad_security_server: str
+    xroad_represented_party: str
     dataset_dir: Path
     send_interval_sec: int
     request_timeout_sec: int
-    verify_tls: bool
+    verify_tls: Union[bool, str]
+    client_cert: Optional[Union[str, Tuple[str, str]]]
 
 
 def load_config() -> SenderConfig:
     load_dotenv()
 
-    xroad_base_url = os.getenv("XROAD_BASE_URL", "").strip()
-    if not xroad_base_url:
-        raise ValueError("XROAD_BASE_URL is required.")
+    security_server_url = (
+        os.getenv("XROAD_SECURITY_SERVER_URL")
+        or os.getenv("XROAD_BASE_URL")
+        or ""
+    ).strip()
+    if not security_server_url:
+        raise ValueError("XROAD_SECURITY_SERVER_URL is required.")
+
+    xroad_client_id = os.getenv("XROAD_CLIENT_ID", "").strip()
+    if not xroad_client_id:
+        raise ValueError("XROAD_CLIENT_ID is required.")
+
+    xroad_service_id = os.getenv("XROAD_SERVICE_ID", "").strip()
+    if not xroad_service_id:
+        raise ValueError("XROAD_SERVICE_ID is required.")
 
     dataset_dir = Path(os.getenv("DATASET_DIR", "./dataset")).expanduser()
     send_interval_sec = int(os.getenv("SEND_INTERVAL_SEC", "10"))
     request_timeout_sec = int(os.getenv("REQUEST_TIMEOUT_SEC", "10"))
-    verify_tls = os.getenv("VERIFY_TLS", "true").strip().lower() == "true"
+    verify_tls = parse_verify_tls(
+        os.getenv("VERIFY_TLS", "true"),
+        os.getenv("XROAD_CA_BUNDLE_PATH", "").strip(),
+    )
+    client_cert = parse_client_cert(
+        os.getenv("XROAD_CERT_PATH", "").strip(),
+        os.getenv("XROAD_KEY_PATH", "").strip(),
+    )
+
     if send_interval_sec < 1:
         raise ValueError("SEND_INTERVAL_SEC must be at least 1.")
     if request_timeout_sec < 1:
         raise ValueError("REQUEST_TIMEOUT_SEC must be at least 1.")
 
     return SenderConfig(
-        xroad_base_url=xroad_base_url.rstrip("/"),
-        xroad_service_path=os.getenv("XROAD_SERVICE_PATH", "/api/images").strip() or "/api/images",
-        xroad_client_id=os.getenv("XROAD_CLIENT_ID", "").strip(),
-        xroad_member_class=os.getenv("XROAD_MEMBER_CLASS", "").strip(),
-        xroad_member_code=os.getenv("XROAD_MEMBER_CODE", "").strip(),
-        xroad_subsystem_code=os.getenv("XROAD_SUBSYSTEM_CODE", "").strip(),
+        security_server_url=security_server_url.rstrip("/"),
+        xroad_client_id=xroad_client_id,
+        xroad_service_id=xroad_service_id,
+        xroad_rest_path=normalize_rest_path(
+            os.getenv("XROAD_REST_PATH")
+            or os.getenv("XROAD_SERVICE_PATH")
+            or "/api/images"
+        ),
+        xroad_issue=os.getenv("XROAD_ISSUE", "").strip(),
+        xroad_user_id=os.getenv("XROAD_USER_ID", "").strip(),
+        xroad_security_server=os.getenv("XROAD_SECURITY_SERVER", "").strip(),
+        xroad_represented_party=os.getenv("XROAD_REPRESENTED_PARTY", "").strip(),
         dataset_dir=dataset_dir,
         send_interval_sec=send_interval_sec,
         request_timeout_sec=request_timeout_sec,
         verify_tls=verify_tls,
+        client_cert=client_cert,
     )
+
+
+def parse_verify_tls(raw_verify_tls: str, ca_bundle_path: str) -> Union[bool, str]:
+    normalized = raw_verify_tls.strip().lower()
+    verify_tls = normalized == "true"
+    if ca_bundle_path:
+        bundle_path = Path(ca_bundle_path).expanduser()
+        if not bundle_path.is_file():
+            raise FileNotFoundError(f"CA bundle file does not exist: {bundle_path}")
+        return str(bundle_path)
+    return verify_tls
+
+
+def parse_client_cert(
+    cert_path_raw: str,
+    key_path_raw: str,
+) -> Optional[Union[str, Tuple[str, str]]]:
+    if not cert_path_raw and not key_path_raw:
+        return None
+    if not cert_path_raw:
+        raise ValueError("XROAD_CERT_PATH is required when XROAD_KEY_PATH is set.")
+
+    cert_path = Path(cert_path_raw).expanduser()
+    if not cert_path.is_file():
+        raise FileNotFoundError(f"Client certificate file does not exist: {cert_path}")
+
+    if not key_path_raw:
+        return str(cert_path)
+
+    key_path = Path(key_path_raw).expanduser()
+    if not key_path.is_file():
+        raise FileNotFoundError(f"Client key file does not exist: {key_path}")
+    return str(cert_path), str(key_path)
+
+
+def normalize_rest_path(raw_path: str) -> str:
+    path = (raw_path or "").strip()
+    if not path or path == "/":
+        return ""
+    if not path.startswith("/"):
+        return f"/{path}"
+    return path
+
+
+def validate_xroad_identifier(identifier: str, min_parts: int, max_parts: int, name: str) -> None:
+    parts = [part for part in identifier.strip("/").split("/") if part]
+    if len(parts) < min_parts or len(parts) > max_parts:
+        raise ValueError(
+            f"{name} must contain between {min_parts} and {max_parts} slash-separated parts."
+        )
+
+
+def encode_xroad_identifier(identifier: str) -> str:
+    return "/".join(quote(part, safe="") for part in identifier.strip("/").split("/") if part)
+
+
+def build_request_url(config: SenderConfig) -> str:
+    validate_xroad_identifier(config.xroad_client_id, 3, 4, "XROAD_CLIENT_ID")
+    validate_xroad_identifier(config.xroad_service_id, 4, 5, "XROAD_SERVICE_ID")
+    encoded_service_id = encode_xroad_identifier(config.xroad_service_id)
+    return f"{config.security_server_url}/r1/{encoded_service_id}{config.xroad_rest_path}"
 
 
 def collect_images(dataset_dir: Path) -> List[Path]:
@@ -78,16 +170,22 @@ def collect_images(dataset_dir: Path) -> List[Path]:
 
 
 def build_headers(config: SenderConfig) -> Dict[str, str]:
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Road-Client": config.xroad_client_id,
+        "X-Road-Id": str(uuid.uuid4()),
+    }
 
-    if config.xroad_client_id:
-        headers["X-Road-Client"] = config.xroad_client_id
-    if config.xroad_member_class:
-        headers["X-Road-Member-Class"] = config.xroad_member_class
-    if config.xroad_member_code:
-        headers["X-Road-Member-Code"] = config.xroad_member_code
-    if config.xroad_subsystem_code:
-        headers["X-Road-Subsystem-Code"] = config.xroad_subsystem_code
+    optional_headers = {
+        "X-Road-Issue": config.xroad_issue,
+        "X-Road-UserId": config.xroad_user_id,
+        "X-Road-Security-Server": config.xroad_security_server,
+        "X-Road-Represented-Party": config.xroad_represented_party,
+    }
+    for header_name, header_value in optional_headers.items():
+        if header_value:
+            headers[header_name] = header_value
 
     return headers
 
@@ -106,25 +204,41 @@ def build_payload(image_path: Path) -> Dict[str, str]:
     }
 
 
+def raise_for_xroad_error(response: requests.Response) -> None:
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        body_excerpt = response.text[:500].strip()
+        xroad_error = response.headers.get("X-Road-Error", "")
+        detail = (
+            f"status={response.status_code} "
+            f"xroad_error={xroad_error or '-'} "
+            f"body={body_excerpt or '-'}"
+        )
+        raise requests.HTTPError(detail, response=response) from exc
+
+
 def send_image(
     session: requests.Session, config: SenderConfig, image_path: Path
 ) -> None:
     payload = build_payload(image_path)
-    url = f"{config.xroad_base_url}{config.xroad_service_path}"
-
     response = session.post(
-        url,
+        build_request_url(config),
         json=payload,
         headers=build_headers(config),
         timeout=config.request_timeout_sec,
         verify=config.verify_tls,
+        cert=config.client_cert,
+        allow_redirects=False,
     )
-    response.raise_for_status()
+    raise_for_xroad_error(response)
     logging.info(
-        "Sent image filename=%s status=%s sent_at=%s",
+        "Sent image filename=%s status=%s client=%s service=%s request_id=%s",
         payload["filename"],
         response.status_code,
-        payload["sent_at"],
+        response.headers.get("X-Road-Client", config.xroad_client_id),
+        response.headers.get("X-Road-Service", config.xroad_service_id),
+        response.headers.get("X-Road-Request-Id", "-"),
     )
 
 
@@ -132,6 +246,12 @@ def run_sender() -> None:
     config = load_config()
     images = collect_images(config.dataset_dir)
     logging.info("Loaded %s images from %s", len(images), config.dataset_dir)
+    logging.info(
+        "X-Road target security_server=%s service_id=%s rest_path=%s",
+        config.security_server_url,
+        config.xroad_service_id,
+        config.xroad_rest_path or "/",
+    )
 
     with requests.Session() as session:
         while True:
